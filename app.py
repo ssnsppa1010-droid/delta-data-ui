@@ -57,9 +57,16 @@ def fetch_tickers(base_url: str) -> pd.DataFrame:
     return pd.DataFrame(rows) if rows else pd.DataFrame()
 
 
-def fetch_candles(base_url: str, symbol: str, resolution: str, days_back: int) -> pd.DataFrame:
-    end_ts = int(time.time())
-    start_ts = int((datetime.now(timezone.utc) - timedelta(days=days_back)).timestamp())
+def dates_to_unix_range(start_d, end_d):
+    start_dt = datetime(start_d.year, start_d.month, start_d.day, 0, 0, 0, tzinfo=timezone.utc)
+    end_dt = datetime(end_d.year, end_d.month, end_d.day, 23, 59, 59, tzinfo=timezone.utc)
+    now_dt = datetime.now(timezone.utc)
+    if end_dt > now_dt:
+        end_dt = now_dt
+    return int(start_dt.timestamp()), int(end_dt.timestamp())
+
+
+def fetch_candles(base_url: str, symbol: str, resolution: str, start_ts: int, end_ts: int) -> pd.DataFrame:
     params = {
         "resolution": resolution,
         "symbol": symbol,
@@ -114,7 +121,15 @@ symbols = sorted(filtered_df["symbol"].dropna().unique().tolist()) if "symbol" i
 
 st.sidebar.divider()
 resolution = st.sidebar.selectbox("Candle Timeframe", ["1m", "5m", "15m", "30m", "1h", "4h", "1d"], index=4)
-days_back = st.sidebar.slider("Days to Pull Back", min_value=1, max_value=30, value=3)
+
+default_end = datetime.now(timezone.utc).date()
+default_start = default_end - timedelta(days=3)
+start_date = st.sidebar.date_input("Start Date (UTC)", value=default_start, max_value=default_end)
+end_date = st.sidebar.date_input("End Date (UTC)", value=default_end, min_value=start_date, max_value=default_end)
+
+start_ts, end_ts = dates_to_unix_range(start_date, end_date)
+if start_ts >= end_ts:
+    st.sidebar.error("Start Date must be earlier than End Date.")
 
 # ------------------------------------------------------------------------------
 # Tabs: Single Pullback | Bulk Export (ZIP) | All Scripts Master
@@ -128,8 +143,8 @@ with tab1:
         default_idx = symbols.index("BTCUSD") if "BTCUSD" in symbols else 0
         symbol = st.selectbox("Select Script", options=symbols, index=default_idx)
 
-        if st.button("Pull Candle Data", type="primary"):
-            with st.spinner(f"Fetching {symbol} ({resolution})..."):
+        if st.button("Pull Candle Data", type="primary", disabled=(start_ts >= end_ts)):
+            with st.spinner(f"Fetching {symbol} ({resolution}) from {start_date} to {end_date}..."):
                 try:
                     tickers_df = fetch_tickers(BASE_URL)
                     if not tickers_df.empty and "symbol" in tickers_df.columns:
@@ -142,18 +157,18 @@ with tab1:
                             c3.metric("24h Volume", t.get("volume", "N/A"))
                             c4.metric("Funding Rate", t.get("funding_rate", "N/A"))
 
-                    df = fetch_candles(BASE_URL, symbol, resolution, days_back)
+                    df = fetch_candles(BASE_URL, symbol, resolution, start_ts, end_ts)
                     if df.empty:
-                        st.warning(f"No candle data returned for {symbol} ({resolution}).")
+                        st.warning(f"No candle data returned for {symbol} ({resolution}) in this range.")
                     else:
-                        st.subheader(f"{symbol} — {len(df)} candles")
+                        st.subheader(f"{symbol} — {len(df)} candles ({start_date} to {end_date})")
                         if "datetime_ist" in df.columns and "close" in df.columns:
                             st.line_chart(df.set_index("datetime_ist")["close"])
                         st.dataframe(df, use_container_width=True)
                         st.download_button(
                             "Download CSV",
                             data=df.to_csv(index=False).encode("utf-8"),
-                            file_name=f"{symbol}_{resolution}_{days_back}d.csv",
+                            file_name=f"{symbol}_{resolution}_{start_date}_to_{end_date}.csv",
                             mime="text/csv",
                         )
                 except Exception as e:
@@ -164,7 +179,7 @@ with tab2:
     bulk_symbols = st.multiselect("Scripts for Bulk Export", options=symbols, default=symbols[:5])
     pause_sec = st.number_input("Delay between requests (seconds)", min_value=0.1, max_value=2.0, value=0.35, step=0.05)
 
-    if st.button("Pull Selected & Build ZIP", disabled=not bulk_symbols):
+    if st.button("Pull Selected & Build ZIP", disabled=(not bulk_symbols or start_ts >= end_ts)):
         zip_buf = io.BytesIO()
         progress = st.progress(0)
         errors = []
@@ -173,9 +188,9 @@ with tab2:
         with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for idx, sym in enumerate(bulk_symbols):
                 try:
-                    df = fetch_candles(BASE_URL, sym, resolution, days_back)
+                    df = fetch_candles(BASE_URL, sym, resolution, start_ts, end_ts)
                     if not df.empty:
-                        zf.writestr(f"{sym}_{resolution}_{days_back}d.csv", df.to_csv(index=False))
+                        zf.writestr(f"{sym}_{resolution}_{start_date}_to_{end_date}.csv", df.to_csv(index=False))
                         saved += 1
                     else:
                         errors.append(f"{sym}: empty")
@@ -192,7 +207,7 @@ with tab2:
             st.download_button(
                 "Download All Selected (ZIP)",
                 data=zip_buf.getvalue(),
-                file_name=f"delta_bulk_{resolution}_{days_back}d.zip",
+                file_name=f"delta_bulk_{resolution}_{start_date}_to_{end_date}.zip",
                 mime="application/zip",
             )
 
