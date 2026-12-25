@@ -1,189 +1,213 @@
-import hashlib
-import hmac
+import io
 import time
-from datetime import datetime, timedelta
+import zipfile
+from datetime import datetime, timedelta, timezone
 import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="Delta India Data Pullback UI", layout="wide")
+st.set_page_config(page_title="Delta India — All Scripts Pullback UI", layout="wide")
+st.title("Delta Exchange India — All Scripts Data Pullback UI")
+st.caption("Direct public market-data pullback (no API key or IP whitelist required for candles & contract master).")
 
-# Initialize session state (lives only in your active browser session)
-if "logged_in" not in st.session_state:
-    st.session_state.logged_in = False
-if "api_key" not in st.session_state:
-    st.session_state.api_key = ""
-if "api_secret" not in st.session_state:
-    st.session_state.api_secret = ""
-if "base_url" not in st.session_state:
-    st.session_state.base_url = "https://api.india.delta.exchange"
-if "env_name" not in st.session_state:
-    st.session_state.env_name = "Production (Live)"
-
-
-def sign_request(api_secret, method, path, query_string="", payload=""):
-    timestamp = str(int(time.time()))
-    signature_data = method + timestamp + path + query_string + payload
-    signature = hmac.new(
-        api_secret.encode("utf-8"),
-        signature_data.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    return timestamp, signature
+# ------------------------------------------------------------------------------
+# Sidebar: Environment & Filters
+# ------------------------------------------------------------------------------
+st.sidebar.header("Environment")
+env = st.sidebar.selectbox("Select Environment", ["Production (Live)", "Testnet (Demo)"])
+BASE_URL = (
+    "https://api.india.delta.exchange"
+    if "Production" in env
+    else "https://cdn-ind.testnet.deltaex.org"
+)
 
 
-def verify_delta_credentials(base_url, api_key, api_secret):
-    """Lightweight read-only check against wallet balances to confirm keys work."""
-    path = "/v2/wallet/balances"
-    timestamp, signature = sign_request(api_secret, "GET", path)
-    headers = {
-        "api-key": api_key,
-        "timestamp": timestamp,
-        "signature": signature,
-        "Content-Type": "application/json",
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_products(base_url: str) -> pd.DataFrame:
+    url = f"{base_url}/v2/products"
+    resp = requests.get(url, timeout=15)
+    resp.raise_for_status()
+    rows = resp.json().get("result", [])
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    keep = [
+        c
+        for c in [
+            "id",
+            "symbol",
+            "contract_type",
+            "underlying_asset_symbol",
+            "settlement_currency",
+            "tick_size",
+            "contract_value",
+            "state",
+        ]
+        if c in df.columns
+    ]
+    return df[keep] if keep else df
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_tickers(base_url: str) -> pd.DataFrame:
+    url = f"{base_url}/v2/tickers"
+    resp = requests.get(url, timeout=15)
+    resp.raise_for_status()
+    rows = resp.json().get("result", [])
+    return pd.DataFrame(rows) if rows else pd.DataFrame()
+
+
+def fetch_candles(base_url: str, symbol: str, resolution: str, days_back: int) -> pd.DataFrame:
+    end_ts = int(time.time())
+    start_ts = int((datetime.now(timezone.utc) - timedelta(days=days_back)).timestamp())
+    params = {
+        "resolution": resolution,
+        "symbol": symbol,
+        "start": start_ts,
+        "end": end_ts,
     }
-    try:
-        res = requests.get(f"{base_url}{path}", headers=headers, timeout=10)
-        return res.status_code == 200, res.status_code, res.text
-    except requests.RequestException as e:
-        return False, 0, str(e)
+    resp = requests.get(f"{base_url}/v2/history/candles", params=params, timeout=20)
+    resp.raise_for_status()
+    rows = resp.json().get("result", [])
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    if "time" in df.columns:
+        df["datetime_ist"] = pd.to_datetime(df["time"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata")
+        df = df.sort_values("datetime_ist").reset_index(drop=True)
+    cols = [c for c in ["datetime_ist", "open", "high", "low", "close", "volume"] if c in df.columns]
+    return df[cols] if cols else df
 
 
-# ==============================================================================
-# PAGE 1: LOGIN PAGE (shown first when you open the Streamlit link)
-# ==============================================================================
-if not st.session_state.logged_in:
-    st.title("Delta Exchange India — Login")
-    st.caption(
-        "Your API credentials are kept only in this browser session and are never saved to GitHub or server files."
+# ------------------------------------------------------------------------------
+# Load Contract Master
+# ------------------------------------------------------------------------------
+try:
+    products_df = fetch_products(BASE_URL)
+except Exception as e:
+    st.error(f"Failed to load products from {BASE_URL}: {e}")
+    st.stop()
+
+if products_df.empty:
+    st.warning("No instruments returned by /v2/products.")
+    st.stop()
+
+contract_types = sorted(products_df["contract_type"].dropna().unique().tolist()) if "contract_type" in products_df.columns else []
+selected_types = st.sidebar.multiselect(
+    "Contract Types",
+    options=contract_types,
+    default=[t for t in ["perpetual_futures", "futures"] if t in contract_types] or contract_types[:2],
+)
+
+filtered_df = products_df.copy()
+if selected_types and "contract_type" in filtered_df.columns:
+    filtered_df = filtered_df[filtered_df["contract_type"].isin(selected_types)]
+
+search_q = st.sidebar.text_input("Filter Symbol / Underlying", "").strip().upper()
+if search_q and "symbol" in filtered_df.columns:
+    mask = filtered_df["symbol"].astype(str).str.upper().str.contains(search_q, na=False)
+    if "underlying_asset_symbol" in filtered_df.columns:
+        mask = mask | filtered_df["underlying_asset_symbol"].astype(str).str.upper().str.contains(search_q, na=False)
+    filtered_df = filtered_df[mask]
+
+symbols = sorted(filtered_df["symbol"].dropna().unique().tolist()) if "symbol" in filtered_df.columns else []
+
+st.sidebar.divider()
+resolution = st.sidebar.selectbox("Candle Timeframe", ["1m", "5m", "15m", "30m", "1h", "4h", "1d"], index=4)
+days_back = st.sidebar.slider("Days to Pull Back", min_value=1, max_value=30, value=3)
+
+# ------------------------------------------------------------------------------
+# Tabs: Single Pullback | Bulk Export (ZIP) | All Scripts Master
+# ------------------------------------------------------------------------------
+tab1, tab2, tab3 = st.tabs(["Single Script Pullback", "Bulk Pull (ZIP)", "All Scripts Master"])
+
+with tab1:
+    if not symbols:
+        st.info("No symbols match the current sidebar filter.")
+    else:
+        default_idx = symbols.index("BTCUSD") if "BTCUSD" in symbols else 0
+        symbol = st.selectbox("Select Script", options=symbols, index=default_idx)
+
+        if st.button("Pull Candle Data", type="primary"):
+            with st.spinner(f"Fetching {symbol} ({resolution})..."):
+                try:
+                    tickers_df = fetch_tickers(BASE_URL)
+                    if not tickers_df.empty and "symbol" in tickers_df.columns:
+                        match = tickers_df[tickers_df["symbol"] == symbol]
+                        if not match.empty:
+                            t = match.iloc[0].to_dict()
+                            c1, c2, c3, c4 = st.columns(4)
+                            c1.metric("Last Price", t.get("close", "N/A"))
+                            c2.metric("Mark Price", t.get("mark_price", "N/A"))
+                            c3.metric("24h Volume", t.get("volume", "N/A"))
+                            c4.metric("Funding Rate", t.get("funding_rate", "N/A"))
+
+                    df = fetch_candles(BASE_URL, symbol, resolution, days_back)
+                    if df.empty:
+                        st.warning(f"No candle data returned for {symbol} ({resolution}).")
+                    else:
+                        st.subheader(f"{symbol} — {len(df)} candles")
+                        if "datetime_ist" in df.columns and "close" in df.columns:
+                            st.line_chart(df.set_index("datetime_ist")["close"])
+                        st.dataframe(df, use_container_width=True)
+                        st.download_button(
+                            "Download CSV",
+                            data=df.to_csv(index=False).encode("utf-8"),
+                            file_name=f"{symbol}_{resolution}_{days_back}d.csv",
+                            mime="text/csv",
+                        )
+                except Exception as e:
+                    st.error(f"Error pulling {symbol}: {e}")
+
+with tab2:
+    st.write("Select multiple scripts to download as a single `.zip` of CSV files (includes small pause to respect rate limits).")
+    bulk_symbols = st.multiselect("Scripts for Bulk Export", options=symbols, default=symbols[:5])
+    pause_sec = st.number_input("Delay between requests (seconds)", min_value=0.1, max_value=2.0, value=0.35, step=0.05)
+
+    if st.button("Pull Selected & Build ZIP", disabled=not bulk_symbols):
+        zip_buf = io.BytesIO()
+        progress = st.progress(0)
+        errors = []
+        saved = 0
+
+        with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for idx, sym in enumerate(bulk_symbols):
+                try:
+                    df = fetch_candles(BASE_URL, sym, resolution, days_back)
+                    if not df.empty:
+                        zf.writestr(f"{sym}_{resolution}_{days_back}d.csv", df.to_csv(index=False))
+                        saved += 1
+                    else:
+                        errors.append(f"{sym}: empty")
+                except Exception as e:
+                    errors.append(f"{sym}: {e}")
+                progress.progress((idx + 1) / len(bulk_symbols))
+                time.sleep(pause_sec)
+
+        st.success(f"Packaged {saved} CSV file(s) into ZIP.")
+        if errors:
+            st.warning("Skipped / Errors: " + "; ".join(errors[:15]))
+
+        if saved > 0:
+            st.download_button(
+                "Download All Selected (ZIP)",
+                data=zip_buf.getvalue(),
+                file_name=f"delta_bulk_{resolution}_{days_back}d.zip",
+                mime="application/zip",
+            )
+
+with tab3:
+    st.write(f"Showing **{len(filtered_df)}** matching scripts out of **{len(products_df)}** total on {env}.")
+    st.dataframe(filtered_df, use_container_width=True)
+    st.download_button(
+        "Download Filtered Scripts Master (CSV)",
+        data=filtered_df.to_csv(index=False).encode("utf-8"),
+        file_name="delta_scripts_master.csv",
+        mime="text/csv",
     )
 
-    with st.form("login_form"):
-        env = st.selectbox(
-            "Environment",
-            ["Production (Live)", "Testnet (Demo)"],
-        )
-        base_url = (
-            "https://api.india.delta.exchange"
-            if "Production" in env
-            else "https://cdn-ind.testnet.deltaex.org"
-        )
-
-        api_key = st.text_input("Delta API Key", type="password")
-        api_secret = st.text_input("Delta API Secret", type="password")
-
-        col1, col2 = st.columns([1, 2])
-        with col1:
-            submit = st.form_submit_button("Login & Verify", type="primary")
-        with col2:
-            skip_login = st.form_submit_button("Continue without API Key (Public Data Only)")
-
-    if submit:
-        if not api_key.strip() or not api_secret.strip():
-            st.error("Please enter both your API Key and API Secret.")
-        else:
-            with st.spinner("Verifying credentials with Delta Exchange India..."):
-                ok, code, msg = verify_delta_credentials(
-                    base_url, api_key.strip(), api_secret.strip()
-                )
-            if ok:
-                st.session_state.logged_in = True
-                st.session_state.api_key = api_key.strip()
-                st.session_state.api_secret = api_secret.strip()
-                st.session_state.base_url = base_url
-                st.session_state.env_name = env
-                st.rerun()
-            else:
-                st.error(
-                    f"Login failed (HTTP {code}). Check your key, secret, environment, and IP whitelist.\n\nDetails: {msg}"
-                )
-
-    if skip_login:
-        st.session_state.logged_in = True
-        st.session_state.api_key = ""
-        st.session_state.api_secret = ""
-        st.session_state.base_url = base_url
-        st.session_state.env_name = env
-        st.rerun()
-
-# ==============================================================================
-# PAGE 2: DATA DOWNLOAD PAGE (shown only after login)
-# ==============================================================================
-else:
-    st.title("Delta Exchange India — Data Pullback & Download")
-
-    # Sidebar status + logout button
-    st.sidebar.success(f"Connected: {st.session_state.env_name}")
-    if st.session_state.api_key:
-        st.sidebar.caption("Mode: Authenticated (Read-Only Session)")
-    else:
-        st.sidebar.caption("Mode: Public Market Data Only")
-
-    if st.sidebar.button("Logout & Clear Keys"):
-        for key in ["logged_in", "api_key", "api_secret", "base_url", "env_name"]:
-            st.session_state.pop(key, None)
-        st.rerun()
-
-    st.sidebar.divider()
-    st.sidebar.header("Query Settings")
-
-    symbol = st.sidebar.text_input("Symbol (e.g. BTCUSD, ETHUSD, XAUTUSD)", "BTCUSD").upper().strip()
-    resolution = st.sidebar.selectbox("Timeframe", ["1m", "5m", "15m", "30m", "1h", "4h", "1d"], index=4)
-    days_back = st.sidebar.slider("Days to Pull Back", min_value=1, max_value=30, value=3)
-
-    if st.sidebar.button("Pull Data", type="primary"):
-        BASE_URL = st.session_state.base_url
-
-        with st.spinner(f"Fetching {symbol} data..."):
-            # 1. Live Ticker
-            ticker_res = requests.get(f"{BASE_URL}/v2/tickers/{symbol}", timeout=10)
-            if ticker_res.status_code == 200 and ticker_res.json().get("result"):
-                t = ticker_res.json()["result"]
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric("Last Price", t.get("close", "N/A"))
-                c2.metric("Mark Price", t.get("mark_price", "N/A"))
-                c3.metric("24h Volume", t.get("volume", "N/A"))
-                c4.metric("Funding Rate", t.get("funding_rate", "N/A"))
-            else:
-                st.warning(f"Could not fetch live ticker for {symbol}.")
-
-            # 2. Historical Candles
-            end_ts = int(time.time())
-            start_ts = int((datetime.utcnow() - timedelta(days=days_back)).timestamp())
-
-            params = {
-                "resolution": resolution,
-                "symbol": symbol,
-                "start": start_ts,
-                "end": end_ts,
-            }
-            res = requests.get(f"{BASE_URL}/v2/history/candles", params=params, timeout=15)
-
-            if res.status_code == 200:
-                candles = res.json().get("result", [])
-                if candles:
-                    df = pd.DataFrame(candles)
-                    df["datetime"] = pd.to_datetime(
-                        df["time"], unit="s", utc=True
-                    ).dt.tz_convert("Asia/Kolkata")
-                    df = df.sort_values("datetime").reset_index(drop=True)
-                    cols = ["datetime", "open", "high", "low", "close", "volume"]
-                    df = df[[c for c in cols if c in df.columns]]
-
-                    st.subheader(f"{symbol} ({resolution}) — {len(df)} Candles")
-                    st.line_chart(df.set_index("datetime")["close"])
-                    st.dataframe(df, use_container_width=True)
-
-                    csv = df.to_csv(index=False).encode("utf-8")
-                    st.download_button(
-                        label="Download CSV",
-                        data=csv,
-                        file_name=f"{symbol}_{resolution}_{days_back}d.csv",
-                        mime="text/csv",
-                    )
-                else:
-                    st.info("No candle data returned for this symbol/timeframe.")
-            else:
-                st.error(f"API Error {res.status_code}: {res.text}")
-    else:
-        st.info("Adjust the settings on the left sidebar and click **Pull Data**.")
+with st.expander("Optional: Private API Notes (Local / Whitelisted IP Only)"):
+    st.write(
+        "Keep authenticated endpoints (balances, positions, orders) out of public cloud apps. "
+        "When running locally from an approved IP, store keys in environment variables or a local `.env` file rather than committing them."
+    )
